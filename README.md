@@ -52,7 +52,9 @@ VITE_GOOGLE_CLIENT_ID=your_google_client_id   # same as the server's
 
 ## 📦 Deployment
 
-Runs on any Node host with a persistent disk. Railway config is included ([nixpacks.toml](nixpacks.toml), [railway.json](railway.json)):
+**Self-hosted with Docker behind Tailscale** (recommended): see [SELF_HOSTING.md](SELF_HOSTING.md). The app stays private to your tailnet, and an optional read-only MCP connector lets Claude read your planner.
+
+It also runs on any Node host with a persistent disk. Railway config is included ([nixpacks.toml](nixpacks.toml), [railway.json](railway.json)):
 
 1. Link your repository in Railway.
 2. Mount a persistent disk volume at `/data` (for SQLite storage).

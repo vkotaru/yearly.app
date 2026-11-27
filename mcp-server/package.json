@@ -1,0 +1,31 @@
+{
+  "name": "yearly-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "The internet-facing MCP connector for Yearly. A separate package from the app on purpose: this is the dependency tree exposed to the public internet, and it serves on node:http and must not contain the app's routes, its session secret or google-auth-library.",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/main.js",
+    "isolation": "node scripts/check-isolation.mjs",
+    "chokepoint": "node scripts/check-chokepoint.mjs",
+    "check": "npm run chokepoint && npm run isolation && tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.30.1",
+    "better-sqlite3": "12.10.1",
+    "jose": "5.10.0",
+    "zod": "4.3.6"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "7.6.13",
+    "@types/node": "22.10.2",
+    "tsx": "4.19.2",
+    "typescript": "5.7.2"
+  },
+  "allowScripts": {
+    "better-sqlite3@12.10.1": true,
+    "esbuild@0.23.1": true
+  }
+}

@@ -27,8 +27,11 @@ npm start               # NODE_ENV=production tsx — server also serves client/
 `./run-dev.sh` passes `--clear`, which **deletes all entries for the current year** before
 seeding. Use `./dev.sh` on a database you care about.
 
-No tests, no linter, no CI. Before committing, verify with `cd client && npm run build` (this is
-the client typecheck) and `cd server && npx tsc --noEmit` for the server.
+No linter, no CI, and no tests for the app itself. Before committing, verify with
+`cd client && npm run build` (this is the client typecheck) and `cd server && npx tsc --noEmit`
+for the server. The MCP connector does have tests: `cd mcp-server && npm test && npm run check`
+(they build the app's real schema from `server/src/db.ts`, so `server/node_modules` must be
+installed).
 
 ## Environment
 
@@ -98,8 +101,34 @@ create/update handlers in `routes/entries.ts` **and** `routes/sync.ts`, `routes/
 
 ## Deployment
 
-Any Node host with a persistent disk. Railway config is included (`nixpacks.toml`,
-`railway.json`): mount a volume at `/data` and set `DATABASE_PATH=/data/yearly.db`.
+Self-hosted in Docker behind Tailscale: [SELF_HOSTING.md](SELF_HOSTING.md). `./deploy.sh` runs
+the app (tailnet-only, its own sidecar, listening on a unix socket via `PORT=unix:/path`);
+`./deploy.sh --mcp` adds the MCP connector.
+
+- `Dockerfile` has two targets, `app` and `mcp`. Always build with an explicit `--target`: the
+  last stage is the connector, so a bare `docker build .` produces the wrong image.
+- `tailscale/serve.json` (the app) must never contain `AllowFunnel`; `deploy.sh` refuses to
+  deploy if it does.
+- In `docker-compose.yml`, every variable on the profiled `mcp` services uses `${VAR:-}`, never
+  `${VAR:?}`: Compose interpolates the whole file, so a required variable there would break
+  `docker compose up` for the app. The connector validates its own settings at startup.
+
+The Railway config (`nixpacks.toml`, `railway.json`) still works for the old deployment: mount a
+volume at `/data` and set `DATABASE_PATH=/data/yearly.db`.
+
+### MCP connector (`mcp-server/`)
+
+A separate package with its own dependency tree and Docker stage. It is the only internet-facing
+part, read-only, and it is how Claude reads the planner. Rules that keep it safe:
+
+- It opens the app's SQLite file **read-only**, and compose mounts that volume `:ro`. It never
+  writes app data; its own OAuth state is in a separate file (`src/store.ts`).
+- Every read of app data goes through `src/queries.ts`, which applies the same visibility rule as
+  `routes/entries.ts` (shared or owned, not deleted). `src/tools.ts` must contain no SQL;
+  `npm run chokepoint` enforces it.
+- **A new entry column is not exposed until it is added to `ENTRY_COLUMNS` in `queries.ts`.**
+  That is deliberate. When adding a field to entries, decide whether Claude should see it.
+- It must never receive `JWT_SECRET`; `src/config.ts` refuses to start if it does.
 
 ## Other docs in the repo
 

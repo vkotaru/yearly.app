@@ -1,0 +1,20 @@
+# Keep the build context small and host-only files out of the images.
+.git/
+.claude/
+**/node_modules/
+**/dist/
+**/*.tsbuildinfo
+*.log
+
+# Local env and data. **/ so a nested one can't be baked in either.
+**/.env
+**/.env.*
+!**/.env.example
+server/data/
+**/*.db
+**/*.db-*
+
+# Docs and notes the images don't need.
+docs/
+*.md
+CLAUDE.local.md

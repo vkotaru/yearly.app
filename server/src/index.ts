@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import authRouter from './routes/auth.js';
@@ -50,6 +51,11 @@ app.use('/api/settings', settingsRouter);
 app.use('/api/backup', backupRouter);
 app.use('/api/sync', syncRouter);
 
+// Unauthenticated on purpose: deploy.sh polls it for the commit it just shipped.
+app.get('/api/health', (_req, res) => {
+  res.json({ status: 'ok', commit: process.env.GIT_SHA || 'unknown' });
+});
+
 // In production, serve the built frontend
 if (process.env.NODE_ENV === 'production') {
   const clientDist = path.join(__dirname, '../../client/dist');
@@ -65,6 +71,21 @@ if (process.env.NODE_ENV === 'production') {
   });
 }
 
-app.listen(PORT, () => {
-  console.log(`Server running on http://localhost:${PORT}`);
-});
+// PORT=unix:/path.sock serves on a unix socket instead of TCP. Self-hosting uses
+// this behind a Tailscale sidecar (SELF_HOSTING.md): with nothing listening on
+// TCP there is no port to reach except through Tailscale Serve.
+if (String(PORT).startsWith('unix:')) {
+  const socketPath = String(PORT).slice('unix:'.length);
+  fs.mkdirSync(path.dirname(socketPath), { recursive: true });
+  // A socket left by an unclean exit makes listen() fail with EADDRINUSE.
+  fs.rmSync(socketPath, { force: true });
+  app.listen(socketPath, () => {
+    // The sidecar runs as another user; the shared volume is the boundary.
+    fs.chmodSync(socketPath, 0o666);
+    console.log(`Server running on unix:${socketPath}`);
+  });
+} else {
+  app.listen(PORT, () => {
+    console.log(`Server running on http://localhost:${PORT}`);
+  });
+}

@@ -1,0 +1,138 @@
+# Self-hosted Yearly, behind Tailscale. See SELF_HOSTING.md.
+#
+#   cp .env.example .env && $EDITOR .env
+#   ./deploy.sh            # → https://yearly.<tailnet>.ts.net          (tailnet ONLY)
+#   ./deploy.sh --mcp      # + https://yearly-mcp.<tailnet>.ts.net/mcp  (public, for Claude)
+#
+# No service publishes a host port. The app listens on a unix socket that only
+# its Tailscale sidecar can reach; the MCP connector likewise, through its own
+# sidecar on its own network.
+
+name: yearly
+
+services:
+  # The app's sidecar: joins the tailnet as `yearly`, terminates HTTPS with
+  # Serve, proxies to the app's socket. Never funnelled — deploy.sh asserts
+  # tailscale/serve.json contains no AllowFunnel.
+  tailscale:
+    image: tailscale/tailscale:latest
+    hostname: ${TS_HOSTNAME:-yearly}
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:?set TS_AUTHKEY in .env}
+      TS_HOSTNAME: ${TS_HOSTNAME:-yearly}
+      TS_STATE_DIR: /var/lib/tailscale
+      # Userspace is enough: the only backend is a unix socket, so this node
+      # needs no network interface of its own.
+      TS_USERSPACE: "true"
+      TS_ACCEPT_DNS: "false"
+      TS_SERVE_CONFIG: /config/serve.json
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      - ./tailscale/serve.json:/config/serve.json:ro
+      - app-socket:/run/yearly
+    restart: unless-stopped
+
+  app:
+    build:
+      context: .
+      # Required: the Dockerfile's last stage is the connector (see its header).
+      target: app
+      args:
+        VITE_GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+        GIT_SHA: ${GIT_SHA:-unknown}
+    restart: unless-stopped
+    # No env_file: every variable is named, so nothing extra leaks in.
+    environment:
+      NODE_ENV: production
+      PORT: unix:/run/yearly/app.sock
+      DATABASE_PATH: /data/yearly.db
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:?set GOOGLE_CLIENT_ID in .env}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      ALLOWED_EMAILS: ${ALLOWED_EMAILS:?set ALLOWED_EMAILS in .env}
+      # CORS: the browser sends this Origin on every API write.
+      FRONTEND_URL: ${APP_ORIGIN:?set APP_ORIGIN in .env, e.g. https://yearly.<tailnet>.ts.net}
+    volumes:
+      - yearly-data:/data
+      - app-socket:/run/yearly
+    # No `ports:` and no shared network namespace: the socket above is the only
+    # way in. The default network is here for outbound calls (Google's keys).
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # The MCP connector and ITS OWN Tailscale node — the only thing in this file
+  # that is ever on the public internet. Both behind `profiles: ["mcp"]`.
+  #
+  # EVERY VARIABLE BELOW USES ${VAR:-}, NEVER ${VAR:?}. Compose interpolates the
+  # whole file before starting anything, so a required variable on a
+  # profiled-out service would break `docker compose up` for the app on any
+  # machine without the connector configured. The connector validates its own
+  # settings at startup (mcp-server/src/config.ts) and refuses to run without them.
+  # ══════════════════════════════════════════════════════════════════════════
+
+  tailscale-mcp:
+    profiles: ["mcp"]
+    image: tailscale/tailscale:latest
+    hostname: ${TS_MCP_HOSTNAME:-yearly-mcp}
+    environment:
+      # A SECOND auth key, tagged (tag:mcp). Revoking one must not kill both
+      # sidecars, and only a tagged node is granted Funnel by the ACL.
+      TS_AUTHKEY: ${TS_MCP_AUTHKEY:-}
+      TS_HOSTNAME: ${TS_MCP_HOSTNAME:-yearly-mcp}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "true"
+      TS_ACCEPT_DNS: "false"
+      TS_SERVE_CONFIG: /config/serve-mcp.json
+    volumes:
+      - tailscale-mcp-state:/var/lib/tailscale
+      - ./tailscale/serve-mcp.json:/config/serve-mcp.json:ro
+      - mcp-socket:/run/mcp
+    # mcpnet only: no route to anything on the app's network.
+    networks:
+      - mcpnet
+    restart: unless-stopped
+
+  mcp:
+    profiles: ["mcp"]
+    build:
+      context: .
+      target: mcp
+      args:
+        GIT_SHA: ${GIT_SHA:-unknown}
+    restart: unless-stopped
+    # NO env_file. The connector must never receive JWT_SECRET (it could then
+    # mint app sessions) or TS_AUTHKEY; config.ts refuses to start if it does.
+    environment:
+      MCP_PUBLIC_ORIGIN: ${MCP_PUBLIC_ORIGIN:-}
+      MCP_AUTHORIZE_ORIGIN: ${MCP_AUTHORIZE_ORIGIN:-}
+      MCP_TOKEN_SECRET: ${MCP_TOKEN_SECRET:-}
+      MCP_ALLOWED_EMAILS: ${MCP_ALLOWED_EMAILS:-}
+      # The public client ID only; the connector has no use for a secret.
+      MCP_GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      MCP_TIMEZONE: ${MCP_TIMEZONE:-}
+      MCP_ALLOW_LOOPBACK_REDIRECT: ${MCP_ALLOW_LOOPBACK_REDIRECT:-}
+      MCP_APP_DB_PATH: /app-data/yearly.db
+      MCP_STORE_PATH: /data/mcp.db
+      MCP_LISTEN: unix:/run/mcp/mcp.sock
+      MCP_PRIVATE_LISTEN: unix:/run/mcp/private.sock
+    volumes:
+      # READ-ONLY. SQLite has no roles; this mount is the least-privilege
+      # control. The kernel refuses every write to the app's data from here.
+      - yearly-data:/app-data:ro
+      - mcp-data:/data
+      - mcp-socket:/run/mcp
+    # Its own sidecar's namespace, which is on mcpnet only — so
+    # `docker compose exec mcp getent hosts app` fails, by design.
+    network_mode: service:tailscale-mcp
+    depends_on:
+      - tailscale-mcp
+      - app
+
+networks:
+  mcpnet: {}
+
+volumes:
+  yearly-data:
+  app-socket:
+  tailscale-state:
+  tailscale-mcp-state:
+  mcp-data:
+  mcp-socket:
