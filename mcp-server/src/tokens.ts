@@ -1,6 +1,6 @@
 import { SignJWT, jwtVerify } from "jose"
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
-import { ALLOWED_EMAILS, ISSUER, RESOURCE_URL, TOKEN_SECRET } from "./config.js"
+import { ALLOWED_EMAILS, ISSUER, PUBLIC_ENABLED, RESOURCE_URL, TOKEN_SECRET } from "./config.js"
 import type { Deps } from "./deps.js"
 import { logger } from "./logger.js"
 import { appUserById } from "./queries.js"
@@ -136,6 +136,8 @@ interface TokenRow {
 
 /** Signature/issuer/audience/expiry, then the live row, then the account. Scopes come from the row. */
 export async function verifyAccessToken(deps: Deps, token: string): Promise<VerifyResult> {
+  // With the public side off there is no signing key and no grant to verify.
+  if (!PUBLIC_ENABLED) return { ok: false, reason: "malformed" }
   let jti: string
   let sub: string
   try {

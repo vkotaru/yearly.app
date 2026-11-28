@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Deploy the current checkout on the server. See SELF_HOSTING.md.
 #
-#   ./deploy.sh          the app only (tailnet-only)
-#   ./deploy.sh --mcp    the app plus the MCP connector (public, for Claude)
+#   ./deploy.sh              the app only (tailnet-only)
+#   ./deploy.sh --internal   + the MCP connector's internal listener on `homelab`,
+#                            for an MCP gateway (recommended)
+#   ./deploy.sh --mcp        + the MCP connector's own public Funnel (optional)
+#
+# --internal and --mcp combine.
 #
 # Builds, starts, then waits until the running containers report the commit
 # that was just built — a 200 alone proves nothing (an SPA fallback also says 200).
@@ -10,10 +14,12 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 mcp=0
+internal=0
 for arg in "$@"; do
   case "$arg" in
     --mcp) mcp=1 ;;
-    *) echo "usage: $0 [--mcp]" >&2; exit 2 ;;
+    --internal) internal=1 ;;
+    *) echo "usage: $0 [--internal] [--mcp]" >&2; exit 2 ;;
   esac
 done
 
@@ -32,7 +38,17 @@ if [ "$mcp" = 1 ]; then
     [ -n "$(envval "$v")" ] || die "$v is empty in .env (needed for --mcp)."
   done
   [ "$(envval MCP_TOKEN_SECRET)" != "$(envval JWT_SECRET)" ] || die "MCP_TOKEN_SECRET must differ from JWT_SECRET."
-  profiles=(--profile mcp)
+  profiles+=(--profile mcp)
+else
+  # Without --mcp there is no public side at all, even if .env still names one:
+  # the shell value wins over .env in Compose interpolation.
+  export MCP_PUBLIC_ORIGIN=""
+fi
+if [ "$internal" = 1 ]; then
+  [ -n "$(envval MCP_ALLOWED_EMAILS)" ] || die "MCP_ALLOWED_EMAILS is empty in .env (needed for --internal)."
+  docker network inspect homelab >/dev/null 2>&1 ||
+    die "--internal needs the external Docker network 'homelab'. Create it once: docker network create homelab"
+  profiles+=(--profile mcp-internal)
 fi
 
 GIT_SHA="$(git rev-parse --short HEAD)"
@@ -66,6 +82,24 @@ app_health() {
     }).on("error", () => process.exit(1))'
 }
 wait_for "app" app_health || die "check: docker compose logs app"
+
+if [ "$internal" = 1 ]; then
+  # From where the gateway stands: a throwaway container on homelab, using the
+  # proxy's own image (it ships wget).
+  internal_health() {
+    docker run --rm --network homelab --entrypoint wget alpine/socat:1.8.1.1 -qO- --timeout=5 \
+      http://yearly-mcp:8790/healthz
+  }
+  wait_for "mcp (internal, http://yearly-mcp:8790)" internal_health ||
+    die "check: docker compose logs mcp mcp-internal-proxy; docker compose exec mcp ls -l /run/mcp-internal/"
+  ioauth="$(docker run --rm --network homelab --entrypoint sh alpine/socat:1.8.1.1 -c \
+    'wget -S -qO- --timeout=5 http://yearly-mcp:8790/.well-known/oauth-authorization-server 2>&1 | grep -o "HTTP/1.1 [0-9]*" | head -1' || true)"
+  [ "$ioauth" = "HTTP/1.1 404" ] ||
+    die "the internal listener served an OAuth document (${ioauth:-no answer}). It must serve /mcp and /healthz only."
+  echo "deploy: no OAuth endpoints on the internal listener"
+  echo "deploy: mint the gateway's token with:"
+  echo "  docker compose exec mcp node scripts/mcp-service-tokens.mjs mint --name mcp-gateway --user <you> --scopes entries:read"
+fi
 
 if [ "$mcp" = 1 ]; then
   origin="$(envval MCP_PUBLIC_ORIGIN)"; origin="${origin%/}"

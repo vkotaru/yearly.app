@@ -131,6 +131,15 @@ export function appUserByGoogleId(db: AppDb, googleId: string): AppUser | null {
   return row ?? null
 }
 
+/** For minting a service token by address. Two accounts with one address is ambiguous: refuse. */
+export function appUserByEmail(db: AppDb, email: string): AppUser | null {
+  const rows = db
+    .prepare(`SELECT id, google_id, email, name FROM users WHERE lower(trim(email)) = ?`)
+    .all(email.trim().toLowerCase()) as AppUser[]
+  if (rows.length > 1) throw new Error(`More than one Yearly account has the address ${email}.`)
+  return rows[0] ?? null
+}
+
 export function appUserById(db: AppDb, id: number): AppUser | null {
   assertUserId(id)
   const row = db.prepare(`SELECT id, google_id, email, name FROM users WHERE id = ?`).get(id) as

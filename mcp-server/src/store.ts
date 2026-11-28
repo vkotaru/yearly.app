@@ -67,6 +67,24 @@ export function openStore(path: string): Store {
     );
     CREATE INDEX IF NOT EXISTS mcp_tokens_user ON mcp_tokens(user_id, client_id);
 
+    -- Credentials for the INTERNAL listener only (service-tokens.ts). Separate
+    -- from mcp_tokens so no OAuth path (refresh reuse, revoke-all) can touch
+    -- them, and no service-token path can touch a grant.
+    CREATE TABLE IF NOT EXISTS mcp_service_tokens (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,       -- sha256, never the token itself
+      user_id INTEGER NOT NULL,              -- the app's users.id
+      google_sub TEXT NOT NULL,              -- pins it to that Google account
+      email TEXT NOT NULL,                   -- for list/rotate; the check reads the app's row
+      scopes TEXT NOT NULL,                  -- space-separated, re-read every call
+      created_at INTEGER NOT NULL,
+      last_used_at INTEGER,
+      expires_at INTEGER,
+      revoked_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS mcp_service_tokens_name ON mcp_service_tokens(name);
+
     CREATE TABLE IF NOT EXISTS mcp_audit (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       at INTEGER NOT NULL,

@@ -79,8 +79,11 @@ RUN node scripts/check-isolation.mjs --strict && \
     MCP_PUBLIC_ORIGIN=https://build.invalid MCP_TOKEN_SECRET=build-check-0123456789abcdef0123456789 \
     MCP_GOOGLE_CLIENT_ID=build.invalid MCP_ALLOWED_EMAILS=build@invalid \
     MCP_APP_DB_PATH=/nonexistent/yearly.db MCP_STORE_PATH=/tmp/build-check.db \
-    node -e "import('./dist/server.js').then(() => console.log('connector imports cleanly'))"
-RUN mkdir -p /data /run/mcp && chown node:node /data /run/mcp
+    node -e "import('./dist/server.js').then(() => console.log('connector imports cleanly'))" && \
+    MCP_INTERNAL_LISTEN=unix:/tmp/build-check.sock MCP_ALLOWED_EMAILS=build@invalid \
+    MCP_APP_DB_PATH=/nonexistent/yearly.db MCP_STORE_PATH=/tmp/build-check-int.db \
+    node -e "import('./dist/server.js').then(() => console.log('internal-only imports cleanly'))"
+RUN mkdir -p /data /run/mcp /run/mcp-internal && chown node:node /data /run/mcp /run/mcp-internal
 USER node
 
 ARG GIT_SHA=unknown

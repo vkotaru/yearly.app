@@ -1,8 +1,18 @@
 # Self-hosting Yearly behind Tailscale
 
 Yearly runs in Docker on your own machine, reachable only from your tailnet. An
-optional second piece, the **MCP connector**, lets Claude (claude.ai, the apps,
-Claude Code) read your planner. It is the only part on the public internet.
+optional second piece, the **MCP connector**, lets Claude read your planner. It
+has two ways in, and you can enable either or both:
+
+- **Internal, through an MCP gateway (recommended).** The gateway is the
+  one public MCP endpoint for all your self-hosted apps: Claude signs in to it
+  once, and it calls each app over the server's `homelab` Docker network.
+  The gateway reaches Yearly at `http://yearly-mcp:8790/mcp` with a
+  service token scoped `entries:read`. Yearly itself then has nothing on the
+  public internet. `./deploy.sh --internal`.
+- **Its own public connector (optional).** Yearly's own Funnel'd endpoint, with
+  OAuth and Sign in with Google, for connecting Claude to Yearly directly.
+  `./deploy.sh --mcp`.
 
 Files: `Dockerfile`, `docker-compose.yml`, `deploy.sh`, `.env.example`,
 `tailscale/serve.json`, `tailscale/serve-mcp.json`, `mcp-server/`.
@@ -14,7 +24,11 @@ you (on tailnet) ──► yearly.<tailnet>.ts.net:443          [tailnet only]
                        tailscale sidecar ──unix socket──► app  (Express + SPA, SQLite)
                                                            │ yearly-data volume (read-write)
                                                            ▼
-Claude's cloud  ──► yearly-mcp.<tailnet>.ts.net:443       [PUBLIC — Funnel]
+MCP gateway ───────► http://yearly-mcp:8790/mcp            [homelab Docker network]
+   (--internal)          mcp-internal-proxy ──unix socket──► mcp
+                         /mcp and /healthz only, service tokens only
+
+Claude's cloud  ──► yearly-mcp.<tailnet>.ts.net:443       [PUBLIC — Funnel, --mcp only]
                        /mcp  /register  /token  /revoke  /.well-known/*
 you (on tailnet) ──► yearly-mcp.<tailnet>.ts.net:8443     [tailnet only, once hardened]
                        /authorize (sign in with Google to approve)
@@ -22,12 +36,15 @@ you (on tailnet) ──► yearly-mcp.<tailnet>.ts.net:8443     [tailnet only, o
                                                            │ yearly-data mounted READ-ONLY
 ```
 
-- **No host ports.** Both services listen on unix sockets that only their own
-  sidecar can reach, so `ss -tlnp` on the box shows nothing new.
+- **No host ports.** Both services listen on unix sockets, each mounted by
+  exactly one proxy, so `ss -tlnp` on the box shows nothing new.
 - **The app is never funnelled.** `deploy.sh` refuses to run if
   `tailscale/serve.json` contains `AllowFunnel`.
 - **The connector can't reach the app.** It sits on its own Docker network
-  (`mcpnet`) and has no route to the app's. The one thing the two share is the
+  (`mcpnet`, shared with nothing) and has no route to the app's, or to
+  `homelab`. Only the internal proxy is on `homelab`, and it mounts only the
+  internal socket, so nothing there can reach OAuth or the consent screen. The
+  one thing the connector and the app share is the
   data volume, which the connector mounts **read-only**: SQLite has no
   database users, so that mount is the least-privilege control. A fully
   compromised connector can't write one row of yearly data, because the kernel
@@ -40,7 +57,12 @@ you (on tailnet) ──► yearly-mcp.<tailnet>.ts.net:8443     [tailnet only, o
 
 ## 1. One-time setup
 
-### Google Cloud console
+With `--internal` only, skip the Google and Tailscale steps below except the
+app's own key: nothing of the connector's is on the tailnet or the internet.
+You need `MCP_ALLOWED_EMAILS` in `.env`, and the `homelab` network, which
+the gateway's setup creates (`docker network create homelab` if it doesn't exist).
+
+### Google Cloud console (`--mcp` only for the connector origins)
 
 Open your existing OAuth client (*APIs & Services → Credentials*) and add the
 new origins to **Authorized JavaScript origins**:
@@ -54,7 +76,7 @@ new origins to **Authorized JavaScript origins**:
 
 1. **App key.** *Settings → Keys → Generate auth key* (reusable). This becomes
    `TS_AUTHKEY`.
-2. **Connector key, tagged.** A second reusable key with tag **`tag:mcp`**. This
+2. **Connector key, tagged (`--mcp` only).** A second reusable key with tag **`tag:mcp`**. This
    becomes `TS_MCP_AUTHKEY`. If the tag already exists for another app's
    connector, reuse it: the ACL below applies to every node with it.
 3. **ACL.** `tag:mcp` gets Funnel, and appears in no `src`, so the
@@ -80,13 +102,20 @@ $EDITOR .env     # every value is explained in the file
 ## 2. Deploy
 
 ```bash
-./deploy.sh          # the app
-./deploy.sh --mcp    # the app + the MCP connector
+./deploy.sh                    # the app
+./deploy.sh --internal         # + the connector, for an MCP gateway (recommended)
+./deploy.sh --internal --mcp   # + the connector's own public endpoint too
 ```
 
 `deploy.sh` builds the checked-out commit, starts it, and waits until the
-containers report that commit, over the app's socket and, with `--mcp`, through
-the real Funnel. To update: `git pull && ./deploy.sh --mcp`.
+containers report that commit: over the app's socket; with `--internal`, from a
+throwaway container on `homelab`, which also checks that no OAuth endpoint
+answers there; and with `--mcp`, through the real Funnel. To update:
+`git pull && ./deploy.sh --internal` (with the same flags as before).
+
+Without `--mcp` the connector runs with no public side at all, even if `.env`
+still names `MCP_PUBLIC_ORIGIN`: no OAuth, no consent page, no Google settings
+needed.
 
 The first time, confirm each sidecar authenticated:
 `docker compose logs tailscale tailscale-mcp`.
@@ -119,6 +148,31 @@ hostname. Open the new URL and sign in. If you installed the old PWA, install
 the new one too, since Android ties an installed PWA to its host.
 
 ## 4. Connect Claude
+
+### Through an MCP gateway (`--internal`)
+
+Mint the gateway's token inside the connector. `--user` is the Yearly account it
+reads as: it must have signed in to the app once and be on `MCP_ALLOWED_EMAILS`.
+
+```bash
+docker compose exec mcp node scripts/mcp-service-tokens.mjs mint \
+    --name mcp-gateway --user you@example.com --scopes entries:read
+```
+
+The token (`yrsvc_…`) is printed once; only its hash is kept. Put it in the
+gateway's secrets with the URL `http://yearly-mcp:8790/mcp` (see your gateway's setup). Then:
+
+```bash
+docker compose exec mcp node scripts/mcp-service-tokens.mjs list
+docker compose exec mcp node scripts/mcp-service-tokens.mjs rotate mcp-gateway
+docker compose exec mcp node scripts/mcp-service-tokens.mjs revoke mcp-gateway
+```
+
+Every call re-checks the token row, the account and `MCP_ALLOWED_EMAILS`, so a
+revoke or an allowlist change applies on the next call. Service tokens work
+only on the internal listener, and OAuth tokens never do.
+
+### Directly, with Yearly's own connector (`--mcp`)
 
 In Claude: *Settings → Connectors → Add custom connector*, URL
 **`https://yearly-mcp.<tailnet>.ts.net/mcp`** (exactly that, including `/mcp`).
@@ -154,7 +208,14 @@ confirm the flow still works. If it fails, unset the variable to go back.
 
 ## 6. Verify (do all of it)
 
-From a device with Tailscale **off**, such as a phone on cellular:
+With `--internal`, `deploy.sh` already checked the listener from `homelab`.
+Also confirm the connector has no route there:
+
+```bash
+docker compose exec mcp getent hosts yearly-mcp   # must FAIL
+```
+
+With `--mcp`, from a device with Tailscale **off**, such as a phone on cellular:
 
 ```
 https://yearly-mcp.<tailnet>.ts.net/healthz    → must answer (JSON with the commit)
@@ -200,3 +261,9 @@ bucket) is still worth doing.
   reads accounts and can't create them. Sign in to the app first.
 - **The connector exits at start:** it prints every missing or unsafe setting.
   Fix `.env` and redeploy.
+- **The gateway gets 421 from Yearly:** it must dial `yearly-mcp:8790` by that
+  name (the `Host` the internal listener checks). Another name needs
+  `MCP_INTERNAL_ALLOWED_HOSTS`.
+- **The gateway gets 401:** `mcp-service-tokens.mjs list` shows whether the
+  token is revoked or expired. A live token is also refused when its account is
+  off `MCP_ALLOWED_EMAILS` (logged as `mcp_auth_failed` with `reason: account`).

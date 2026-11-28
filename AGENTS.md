@@ -103,7 +103,8 @@ create/update handlers in `routes/entries.ts` **and** `routes/sync.ts`, `routes/
 
 Self-hosted in Docker behind Tailscale: [SELF_HOSTING.md](SELF_HOSTING.md). `./deploy.sh` runs
 the app (tailnet-only, its own sidecar, listening on a unix socket via `PORT=unix:/path`);
-`./deploy.sh --mcp` adds the MCP connector.
+`./deploy.sh --internal` adds the MCP connector for an MCP gateway (on the `homelab`
+Docker network), and `./deploy.sh --mcp` its own public Funnel endpoint. They combine.
 
 - `Dockerfile` has two targets, `app` and `mcp`. Always build with an explicit `--target`: the
   last stage is the connector, so a bare `docker build .` produces the wrong image.
@@ -118,8 +119,18 @@ volume at `/data` and set `DATABASE_PATH=/data/yearly.db`.
 
 ### MCP connector (`mcp-server/`)
 
-A separate package with its own dependency tree and Docker stage. It is the only internet-facing
-part, read-only, and it is how Claude reads the planner. Rules that keep it safe:
+A separate package with its own dependency tree and Docker stage. It is how Claude reads the
+planner, read-only, through one or both of two surfaces:
+
+- **internal** (`MCP_INTERNAL_LISTEN`): `/mcp` and `/healthz` only, **service tokens only**
+  (`src/service-tokens.ts`, `scripts/mcp-service-tokens.mjs`). An MCP gateway on the same host reaches it
+  at `http://yearly-mcp:8790/mcp` through `mcp-internal-proxy`. The recommended path.
+- **public** (`MCP_PUBLIC_ORIGIN`): OAuth 2.1 with Sign in with Google, on its own Funnel'd
+  Tailscale node. Optional: leave `MCP_PUBLIC_ORIGIN` empty and no OAuth code path is reachable.
+
+`src/server.ts` picks the credential from the listener a request arrived on: the internal one
+verifies service tokens and nothing else, every other one OAuth JWTs only. Keep that split; the
+tests in `tests/service-tokens.test.ts` hold it. Rules that keep it safe:
 
 - It opens the app's SQLite file **read-only**, and compose mounts that volume `:ro`. It never
   writes app data; its own OAuth state is in a separate file (`src/store.ts`).

@@ -1,5 +1,14 @@
 import type { IncomingMessage, ServerResponse } from "node:http"
-import { AUTHORIZE_ON_PUBLIC, GIT_SHA, PUBLIC_ORIGIN, RESOURCE_URL, VERSION } from "./config.js"
+import {
+  ALLOWED_EMAILS,
+  AUTHORIZE_ON_PUBLIC,
+  GIT_SHA,
+  INTERNAL_ALLOWED_HOSTS,
+  PUBLIC_ENABLED,
+  PUBLIC_ORIGIN,
+  RESOURCE_URL,
+  VERSION,
+} from "./config.js"
 import type { Deps } from "./deps.js"
 import {
   BodyTooLarge,
@@ -19,7 +28,8 @@ import { logger } from "./logger.js"
 import { handleMcpRequest } from "./mcp.js"
 import { registerOAuthRoutes } from "./oauth.js"
 import { LIMITS, rateLimit } from "./ratelimit.js"
-import { verifyAccessToken } from "./tokens.js"
+import { verifyServiceToken } from "./service-tokens.js"
+import { verifyAccessToken, type VerifyResult } from "./tokens.js"
 
 // ──────────────────────────────────────────────────────────
 // Routes, all exact paths, no catch-all.
@@ -28,40 +38,76 @@ import { verifyAccessToken } from "./tokens.js"
 //   public   the funnelled :443 socket — everything except /authorize
 //            (and /authorize too while MCP_AUTHORIZE_ORIGIN is unset)
 //   private  the tailnet-only :8443 socket — /authorize and /healthz only
+//   internal the homelab socket (MCP_INTERNAL_LISTEN) — /mcp and /healthz,
+//            service tokens only, for an MCP gateway
 //   all      a single TCP listener, local development only
+//
+// The listener also decides which credential is accepted, and that is the
+// whole token split: `internal` verifies service tokens and nothing else (a JWT
+// is not one, so it is refused as malformed); every other surface verifies
+// OAuth JWTs and never calls verifyServiceToken.
 // ──────────────────────────────────────────────────────────
 
-export type Surface = "public" | "private" | "all"
+export type Surface = "public" | "private" | "internal" | "all"
 
 const PRIVATE_PATHS = new Set(["/authorize", "/healthz"])
+const INTERNAL_PATHS = new Set(["/mcp", "/healthz"])
 
 function servesPath(surface: Surface, path: string): boolean {
   if (surface === "private") return PRIVATE_PATHS.has(path)
+  if (surface === "internal") return INTERNAL_PATHS.has(path)
   if (surface === "public" && path === "/authorize") return AUTHORIZE_ON_PUBLIC
   return true
 }
 
-/** The 401 that STARTS the OAuth flow: without resource_metadata a client cannot discover the server. */
-function unauthorized(res: ServerResponse, detail: string): void {
+/**
+ * The 401 that STARTS the OAuth flow: without resource_metadata a client cannot
+ * discover the server. The internal listener has no OAuth flow to start, so its
+ * 401 points nowhere.
+ */
+function unauthorized(res: ServerResponse, detail: string, surface: Surface): void {
+  const challenge =
+    surface === "internal" || !PUBLIC_ENABLED
+      ? `Bearer realm="yearly-internal", error="invalid_token", error_description="${detail}"`
+      : `Bearer realm="yearly", error="invalid_token", error_description="${detail}", ` +
+        `resource_metadata="${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource"`
   json(
     res,
     401,
     { error: "invalid_token", error_description: detail },
-    {
-      "Cache-Control": "no-store",
-      "WWW-Authenticate":
-        `Bearer realm="yearly", error="invalid_token", error_description="${detail}", ` +
-        `resource_metadata="${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource"`,
-    }
+    { "Cache-Control": "no-store", "WWW-Authenticate": challenge }
   )
+}
+
+/**
+ * The internal listener's authority check. Nothing proxies it but a byte pipe,
+ * so the plain `Host` header is what the caller sent, and it must name this
+ * listener (INTERNAL_ALLOWED_HOSTS). X-Forwarded-* is ignored here: nothing on
+ * this path sets one, so any value is the caller's own claim.
+ */
+function checkInternalHost(ctx: Ctx): boolean {
+  const host = (ctx.req.headers.host ?? "").toLowerCase()
+  if (INTERNAL_ALLOWED_HOSTS.has(host)) return true
+  logger.warn("mcp_host_rejected", {
+    surface: "internal",
+    received: host,
+    expected: Array.from(INTERNAL_ALLOWED_HOSTS),
+    path: ctx.url.pathname,
+  })
+  rpcError(ctx.res, 421, -32000, "This server does not serve that hostname.")
+  return false
 }
 
 export function createRequestListener(deps: Deps, surface: Surface = "all") {
   const router = new Router()
+  const verify = (bearer: string): Promise<VerifyResult> | VerifyResult =>
+    surface === "internal"
+      ? verifyServiceToken(deps.store, deps.appDb, ALLOWED_EMAILS, bearer)
+      : verifyAccessToken(deps, bearer)
 
   // The deploy check polls for the commit it just shipped, not for a 200.
   router.add("GET", "/healthz", (ctx) => {
-    json(ctx.res, 200, { status: "ok", service: "yearly-mcp", version: VERSION, commit: GIT_SHA, resource: RESOURCE_URL })
+    json(ctx.res, 200, { status: "ok", service: "yearly-mcp", version: VERSION, commit: GIT_SHA, resource: RESOURCE_URL || null })
   })
 
   router.add("POST", "/mcp", async (ctx) => {
@@ -69,16 +115,17 @@ export function createRequestListener(deps: Deps, surface: Surface = "all") {
 
     const authz = ctx.req.headers.authorization
     const bearer = typeof authz === "string" && /^bearer /i.test(authz) ? authz.slice(7).trim() : null
-    if (!bearer) return unauthorized(ctx.res, "A bearer token is required.")
+    if (!bearer) return unauthorized(ctx.res, "A bearer token is required.", surface)
 
     // Refused at the door: nothing is parsed and no tool runs without a token.
-    const verified = await verifyAccessToken(deps, bearer)
+    const verified = await verify(bearer)
     if (!verified.ok) {
-      logger.warn("mcp_auth_failed", { reason: verified.reason, ip: ctx.clientIp })
+      logger.warn("mcp_auth_failed", { surface, reason: verified.reason, ip: ctx.clientIp })
       // One shape for every failure, so "revoked" vs "unknown" leaks nothing.
       return unauthorized(
         ctx.res,
-        verified.reason === "expired" ? "The access token has expired." : "The access token is not valid."
+        verified.reason === "expired" ? "The access token has expired." : "The access token is not valid.",
+        surface
       )
     }
     const auth = verified.auth
@@ -104,7 +151,9 @@ export function createRequestListener(deps: Deps, surface: Surface = "all") {
     await handleMcpRequest(deps, ctx, auth, parsed)
   })
 
-  registerOAuthRoutes(deps, router)
+  // The OAuth endpoints exist only where a browser or Claude's cloud can reach
+  // them, and only when the public side is configured at all.
+  if (surface !== "internal" && PUBLIC_ENABLED) registerOAuthRoutes(deps, router)
 
   return async function listener(req: IncomingMessage, res: ServerResponse): Promise<void> {
     // Over a unix socket the request line carries no real authority; this base
@@ -115,15 +164,20 @@ export function createRequestListener(deps: Deps, surface: Surface = "all") {
       res,
       url,
       method: (req.method ?? "GET").toUpperCase(),
-      clientIp: clientIpOf(req),
-      forwardedHost: forwardedHostOf(req),
+      // On the internal socket the peer is the proxy and every forwarded header
+      // is the caller's own claim, so none is read.
+      clientIp: surface === "internal" ? "internal" : clientIpOf(req),
+      forwardedHost: surface === "internal" ? null : forwardedHostOf(req),
     }
 
     try {
-      if (!checkHost(ctx).ok) return
+      if (surface === "internal") {
+        if (!checkInternalHost(ctx)) return
+      } else if (!checkHost(ctx).ok) return
       if (!checkOrigin(ctx).ok) return
 
-      if (ctx.method === "OPTIONS") {
+      // No browser has any business on the internal listener, so no preflight.
+      if (ctx.method === "OPTIONS" && surface !== "internal") {
         // Everything public here is CORS-open by design: the documents carry no
         // secrets and the token endpoint authenticates with PKCE, not a cookie.
         return send(res, 204, null, {

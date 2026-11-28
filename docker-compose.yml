@@ -1,12 +1,13 @@
 # Self-hosted Yearly, behind Tailscale. See SELF_HOSTING.md.
 #
 #   cp .env.example .env && $EDITOR .env
-#   ./deploy.sh            # → https://yearly.<tailnet>.ts.net          (tailnet ONLY)
-#   ./deploy.sh --mcp      # + https://yearly-mcp.<tailnet>.ts.net/mcp  (public, for Claude)
+#   ./deploy.sh              # → https://yearly.<tailnet>.ts.net          (tailnet ONLY)
+#   ./deploy.sh --internal   # + http://yearly-mcp:8790/mcp on `homelab`   (an MCP gateway)
+#   ./deploy.sh --mcp        # + https://yearly-mcp.<tailnet>.ts.net/mcp  (public, optional)
 #
 # No service publishes a host port. The app listens on a unix socket that only
-# its Tailscale sidecar can reach; the MCP connector likewise, through its own
-# sidecar on its own network.
+# its Tailscale sidecar can reach; the MCP connector likewise listens only on
+# unix sockets, each mounted by exactly one proxy.
 
 name: yearly
 
@@ -58,8 +59,14 @@ services:
     # way in. The default network is here for outbound calls (Google's keys).
 
   # ══════════════════════════════════════════════════════════════════════════
-  # The MCP connector and ITS OWN Tailscale node — the only thing in this file
-  # that is ever on the public internet. Both behind `profiles: ["mcp"]`.
+  # The MCP connector: read-only access to the planner for Claude. Two ways in,
+  # each its own profile, and the connector is in both:
+  #
+  #   mcp-internal  mcp-internal-proxy on the external `homelab` network, for
+  #                 an MCP gateway (the recommended path). Service
+  #                 tokens only, /mcp and /healthz only.
+  #   mcp           its OWN Tailscale node, Funnel'd, with OAuth + Google
+  #                 sign-in, for connecting Claude to this app directly.
   #
   # EVERY VARIABLE BELOW USES ${VAR:-}, NEVER ${VAR:?}. Compose interpolates the
   # whole file before starting anything, so a required variable on a
@@ -84,14 +91,16 @@ services:
     volumes:
       - tailscale-mcp-state:/var/lib/tailscale
       - ./tailscale/serve-mcp.json:/config/serve-mcp.json:ro
+      # The public and private sockets. Never the internal one.
       - mcp-socket:/run/mcp
-    # mcpnet only: no route to anything on the app's network.
+    # Its own network, for reaching Tailscale's control plane. It reaches the
+    # connector through the socket volume above, not over any network.
     networks:
-      - mcpnet
+      - mcp-ts
     restart: unless-stopped
 
   mcp:
-    profiles: ["mcp"]
+    profiles: ["mcp", "mcp-internal"]
     build:
       context: .
       target: mcp
@@ -101,9 +110,12 @@ services:
     # NO env_file. The connector must never receive JWT_SECRET (it could then
     # mint app sessions) or TS_AUTHKEY; config.ts refuses to start if it does.
     environment:
+      # Empty = no public side at all (deploy.sh --internal alone forces this):
+      # no OAuth, no consent page, only the internal listener.
       MCP_PUBLIC_ORIGIN: ${MCP_PUBLIC_ORIGIN:-}
       MCP_AUTHORIZE_ORIGIN: ${MCP_AUTHORIZE_ORIGIN:-}
       MCP_TOKEN_SECRET: ${MCP_TOKEN_SECRET:-}
+      # Re-checked on every call, for OAuth grants and service tokens alike.
       MCP_ALLOWED_EMAILS: ${MCP_ALLOWED_EMAILS:-}
       # The public client ID only; the connector has no use for a secret.
       MCP_GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
@@ -113,21 +125,71 @@ services:
       MCP_STORE_PATH: /data/mcp.db
       MCP_LISTEN: unix:/run/mcp/mcp.sock
       MCP_PRIVATE_LISTEN: unix:/run/mcp/private.sock
+      MCP_INTERNAL_LISTEN: ${MCP_INTERNAL_LISTEN:-unix:/run/mcp-internal/internal.sock}
+      MCP_INTERNAL_ALLOWED_HOSTS: ${MCP_INTERNAL_ALLOWED_HOSTS:-}
     volumes:
       # READ-ONLY. SQLite has no roles; this mount is the least-privilege
       # control. The kernel refuses every write to the app's data from here.
       - yearly-data:/app-data:ro
       - mcp-data:/data
       - mcp-socket:/run/mcp
-    # Its own sidecar's namespace, which is on mcpnet only — so
-    # `docker compose exec mcp getent hosts app` fails, by design.
-    network_mode: service:tailscale-mcp
+      - mcp-internal-socket:/run/mcp-internal
+    # Its own network, shared with nothing: outbound only (Google's signing
+    # keys). Both proxies reach it through socket volumes. So
+    # `docker compose exec mcp getent hosts app` fails, by design, and so does
+    # every name on `homelab`.
+    networks:
+      - mcpnet
     depends_on:
-      - tailscale-mcp
       - app
 
+  # A byte pipe from TCP :8790 on the external `homelab` network to the
+  # connector's INTERNAL socket, and nothing else:
+  #
+  #   - On `homelab` ONLY: no route to the app, the connector or the internet.
+  #   - Mounts ONLY the internal socket's volume. The public (Funnel) and
+  #     private (consent) sockets are on mcp-socket, which it never sees, so a
+  #     homelab caller can reach neither OAuth nor the consent screen.
+  #   - The internal listener serves /mcp and /healthz only and accepts service
+  #     tokens only (scripts/mcp-service-tokens.mjs).
+  #   - Plain HTTP on purpose: the hop never leaves this machine's Docker
+  #     bridge, and both ends are containers this box runs.
+  mcp-internal-proxy:
+    profiles: ["mcp-internal"]
+    image: alpine/socat:1.8.1.1
+    restart: unless-stopped
+    command:
+      - TCP-LISTEN:8790,fork,reuseaddr
+      - UNIX-CONNECT:/run/mcp-internal/internal.sock
+    # The socket is mode 0666 (main.ts), so no root is needed to reach it.
+    user: "65534:65534"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - mcp-internal-socket:/run/mcp-internal
+    networks:
+      homelab:
+        # The stable name the gateway dials, and the Host the connector checks
+        # (MCP_INTERNAL_ALLOWED_HOSTS defaults to yearly-mcp:8790).
+        aliases: ["yearly-mcp"]
+    depends_on:
+      - mcp
+
+# ── Networks ─────────────────────────────────────────────────────────────────
+#
+#   default  app + its sidecar
+#   mcpnet   the connector alone (outbound only)
+#   mcp-ts   the connector's Tailscale sidecar alone
+#   homelab  mcp-internal-proxy only (external; shared with the gateway)
+#
+# No network holds both the app and anything of the connector's. The only
+# bridge between them is the app's database, mounted read-only.
 networks:
   mcpnet: {}
+  mcp-ts: {}
+  homelab:
+    external: true
 
 volumes:
   yearly-data:
@@ -136,3 +198,4 @@ volumes:
   tailscale-mcp-state:
   mcp-data:
   mcp-socket:
+  mcp-internal-socket:

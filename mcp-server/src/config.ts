@@ -41,11 +41,15 @@ export const DEV_MODE = bool("MCP_DEV_MODE")
 
 // ── Origins ────────────────────────────────────────────────
 
-/** The Funnel'd origin Anthropic's cloud connects to, e.g. https://yearly-mcp.<tailnet>.ts.net */
-const publicOriginRaw = required(
-  "MCP_PUBLIC_ORIGIN",
-  "It is the Funnel'd origin, e.g. https://yearly-mcp.<tailnet>.ts.net"
-)
+/**
+ * The Funnel'd origin Anthropic's cloud connects to, e.g.
+ * https://yearly-mcp.<tailnet>.ts.net. OPTIONAL: empty turns the whole public
+ * side off (no OAuth, no consent page, no public or private listener), and the
+ * connector serves only the internal listener below. That is the shape when
+ * an MCP gateway in front of several apps is what Claude talks to.
+ */
+const publicOriginRaw = optional("MCP_PUBLIC_ORIGIN")
+export const PUBLIC_ENABLED = publicOriginRaw !== ""
 export const PUBLIC_ORIGIN = stripTrailingSlash(publicOriginRaw)
 if (publicOriginRaw && !/^https:\/\//.test(PUBLIC_ORIGIN) && !DEV_MODE) {
   problems.push("MCP_PUBLIC_ORIGIN must be https://. Claude's cloud will not fetch anything else.")
@@ -58,11 +62,13 @@ if (publicOriginRaw && !/^https:\/\//.test(PUBLIC_ORIGIN) && !DEV_MODE) {
  * constant because moving it is both the best hardening available and the
  * likeliest thing to break the connector for reasons no log shows.
  */
-export const AUTHORIZE_ORIGIN = stripTrailingSlash(optional("MCP_AUTHORIZE_ORIGIN", PUBLIC_ORIGIN))
+export const AUTHORIZE_ORIGIN = PUBLIC_ENABLED
+  ? stripTrailingSlash(optional("MCP_AUTHORIZE_ORIGIN", PUBLIC_ORIGIN))
+  : ""
 export const AUTHORIZE_ON_PUBLIC = AUTHORIZE_ORIGIN === PUBLIC_ORIGIN
 
 /** RFC 8707 resource. Must equal the URL typed into Claude, path included. */
-export const RESOURCE_URL = `${PUBLIC_ORIGIN}/mcp`
+export const RESOURCE_URL = PUBLIC_ENABLED ? `${PUBLIC_ORIGIN}/mcp` : ""
 export const ISSUER = PUBLIC_ORIGIN
 export const AUTHORIZATION_ENDPOINT = `${AUTHORIZE_ORIGIN}/authorize`
 export const TOKEN_ENDPOINT = `${PUBLIC_ORIGIN}/token`
@@ -71,7 +77,10 @@ export const REVOCATION_ENDPOINT = `${PUBLIC_ORIGIN}/revoke`
 
 // ── Secrets ────────────────────────────────────────────────
 
-export const TOKEN_SECRET = required("MCP_TOKEN_SECRET", "Generate one with: openssl rand -base64 32")
+/** Signs OAuth access tokens; only the public side issues any. */
+export const TOKEN_SECRET = PUBLIC_ENABLED
+  ? required("MCP_TOKEN_SECRET", "Generate one with: openssl rand -base64 32")
+  : ""
 if (TOKEN_SECRET && TOKEN_SECRET.length < 32) {
   problems.push("MCP_TOKEN_SECRET must be at least 32 characters.")
 }
@@ -94,14 +103,14 @@ for (const appSecret of ["JWT_SECRET", "GOOGLE_CLIENT_SECRET"]) {
  * The Google OAuth client ID the consent screen signs in with. The same public
  * ID as the app's VITE_GOOGLE_CLIENT_ID; the connector never needs the secret.
  */
-export const GOOGLE_CLIENT_ID = required(
-  "MCP_GOOGLE_CLIENT_ID",
-  "The app's Google OAuth client ID (the same value as VITE_GOOGLE_CLIENT_ID)."
-)
+export const GOOGLE_CLIENT_ID = PUBLIC_ENABLED
+  ? required("MCP_GOOGLE_CLIENT_ID", "The app's Google OAuth client ID (the same value as VITE_GOOGLE_CLIENT_ID).")
+  : ""
 
 /**
  * Required, with no "unset means anyone" default: this list names who may hand
- * an agent a 30-day credential, and it is re-checked on every tool call.
+ * an agent a 30-day credential, and it is re-checked on every tool call — for
+ * OAuth grants and service tokens alike.
  */
 export const ALLOWED_EMAILS = new Set(
   list(
@@ -151,7 +160,7 @@ export const LISTEN = optional("MCP_LISTEN", "unix:/run/mcp/mcp.sock")
 export const LISTEN_SOCKET = LISTEN.startsWith("unix:") ? LISTEN.slice("unix:".length) : null
 export const LISTEN_HOST = LISTEN_SOCKET ? null : LISTEN.replace(/:\d+$/, "") || "127.0.0.1"
 export const LISTEN_PORT = LISTEN_SOCKET ? null : Number(LISTEN.match(/:(\d+)$/)?.[1] ?? 0)
-if (!LISTEN_SOCKET && !(LISTEN_PORT && LISTEN_PORT > 0)) {
+if (PUBLIC_ENABLED && !LISTEN_SOCKET && !(LISTEN_PORT && LISTEN_PORT > 0)) {
   problems.push(`MCP_LISTEN='${LISTEN}' is neither unix:/path.sock nor host:port.`)
 }
 
@@ -162,12 +171,55 @@ if (!LISTEN_SOCKET && !(LISTEN_PORT && LISTEN_PORT > 0)) {
  * is what says which port it came in on — a funnelled client controls its Host
  * header, not which socket Serve dials.
  */
-export const PRIVATE_LISTEN_SOCKET = LISTEN_SOCKET
+export const PRIVATE_LISTEN_SOCKET = PUBLIC_ENABLED && LISTEN_SOCKET
   ? optional("MCP_PRIVATE_LISTEN", "unix:/run/mcp/private.sock").replace(/^unix:/, "") || null
   : null
 if (LISTEN_SOCKET && PRIVATE_LISTEN_SOCKET === LISTEN_SOCKET) {
   problems.push("MCP_PRIVATE_LISTEN must be a different socket from MCP_LISTEN.")
 }
+
+/**
+ * The INTERNAL listener: /mcp and /healthz only, service tokens only
+ * (service-tokens.ts), for an MCP gateway. A unix socket that only the
+ * `mcp-internal-proxy` sidecar in docker-compose.yml mounts; that sidecar sits
+ * on the external `homelab` Docker network and nowhere else, so the connector
+ * itself joins no network another project shares.
+ *
+ * Empty means no internal listener. Compose sets it by default.
+ */
+const internalListenRaw = optional("MCP_INTERNAL_LISTEN")
+export const INTERNAL_LISTEN_SOCKET = internalListenRaw.startsWith("unix:")
+  ? internalListenRaw.slice("unix:".length) || null
+  : null
+if (internalListenRaw && !INTERNAL_LISTEN_SOCKET) {
+  problems.push(`MCP_INTERNAL_LISTEN='${internalListenRaw}' must be unix:/path.sock (a TCP port would be reachable by more than the proxy).`)
+}
+if (INTERNAL_LISTEN_SOCKET && PUBLIC_ENABLED && !LISTEN_SOCKET) {
+  problems.push("MCP_INTERNAL_LISTEN needs MCP_LISTEN to be a unix socket too; over TCP there is one development listener.")
+}
+if (
+  INTERNAL_LISTEN_SOCKET &&
+  PUBLIC_ENABLED &&
+  (INTERNAL_LISTEN_SOCKET === LISTEN_SOCKET || INTERNAL_LISTEN_SOCKET === PRIVATE_LISTEN_SOCKET)
+) {
+  problems.push("MCP_INTERNAL_LISTEN must be a different socket from MCP_LISTEN and MCP_PRIVATE_LISTEN.")
+}
+if (!PUBLIC_ENABLED && !INTERNAL_LISTEN_SOCKET) {
+  problems.push(
+    "Nothing to serve: set MCP_PUBLIC_ORIGIN (Claude connects directly) and/or MCP_INTERNAL_LISTEN (an MCP gateway)."
+  )
+}
+
+/**
+ * The `Host` values the internal listener answers to. Its own list, NOT
+ * MCP_ALLOWED_HOSTS: those match the X-Forwarded-Host Tailscale Serve sets, and
+ * the internal hostname must not become acceptable on the public surface.
+ * Nothing rewrites Host on the internal path (the proxy is a byte pipe), so it
+ * is what the caller dialled.
+ */
+export const INTERNAL_ALLOWED_HOSTS = new Set(
+  list(optional("MCP_INTERNAL_ALLOWED_HOSTS") || "yearly-mcp:8790").map((h) => h.toLowerCase())
+)
 
 /**
  * Over a socket only Serve can connect, so its forwarded headers are trusted.
@@ -191,13 +243,15 @@ function hostOf(origin: string): string {
  * Serve overwrites X-Forwarded-Host rather than appending, so it can't be forged.
  */
 export const ALLOWED_HOSTS = new Set(
-  list(optional("MCP_ALLOWED_HOSTS") || [hostOf(PUBLIC_ORIGIN), hostOf(AUTHORIZE_ORIGIN)].join(",")).map(
-    (h) => h.toLowerCase()
-  )
+  list(optional("MCP_ALLOWED_HOSTS") || [hostOf(PUBLIC_ORIGIN), hostOf(AUTHORIZE_ORIGIN)].join(","))
+    .map((h) => h.toLowerCase())
+    .filter(Boolean)
 )
 
 /** Only our own consent page POSTs from a browser. Claude's cloud sends no Origin. */
-export const ALLOWED_ORIGINS = new Set([PUBLIC_ORIGIN, AUTHORIZE_ORIGIN].map((o) => o.toLowerCase()))
+export const ALLOWED_ORIGINS = new Set(
+  [PUBLIC_ORIGIN, AUTHORIZE_ORIGIN].map((o) => o.toLowerCase()).filter(Boolean)
+)
 
 // ── Redirect-URI allowlist ─────────────────────────────────
 
@@ -229,6 +283,7 @@ if (problems.length > 0) {
 }
 
 export const config = {
+  PUBLIC_ENABLED,
   PUBLIC_ORIGIN,
   AUTHORIZE_ORIGIN,
   AUTHORIZE_ON_PUBLIC,
@@ -236,7 +291,9 @@ export const config = {
   AUTHORIZATION_ENDPOINT,
   LISTEN,
   PRIVATE_LISTEN_SOCKET,
+  INTERNAL_LISTEN_SOCKET,
   ALLOWED_HOSTS,
+  INTERNAL_ALLOWED_HOSTS,
   TIMEZONE,
   GIT_SHA,
 } as const

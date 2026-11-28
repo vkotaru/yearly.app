@@ -90,7 +90,7 @@ export function seedEntry(fields: Record<string, unknown>): number {
   return Number(r.lastInsertRowid)
 }
 
-export async function startServer(surface: "all" | "public" | "private" = "all"): Promise<{ server: Server; base: string }> {
+export async function startServer(surface: "all" | "public" | "private" | "internal" = "all"): Promise<{ server: Server; base: string }> {
   const server = createServer(createRequestListener(deps, surface))
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
   const { port } = server.address() as AddressInfo
