@@ -105,6 +105,8 @@ Self-hosted in Docker behind Tailscale: [SELF_HOSTING.md](SELF_HOSTING.md). `./d
 the app (tailnet-only, its own sidecar, listening on a unix socket via `PORT=unix:/path`);
 `./deploy.sh --internal` adds the MCP connector for an MCP gateway (on the `homelab`
 Docker network), and `./deploy.sh --mcp` its own public Funnel endpoint. They combine.
+`scripts/deploy-gate.sh` is the forced command for a deploy-only SSH key (`ssh yearly-deploy
+deploy|status|logs|health`); it takes deploy.sh's flags from `DEPLOY_FLAGS` in `.env`.
 
 - `Dockerfile` has two targets, `app` and `mcp`. Always build with an explicit `--target`: the
   last stage is the connector, so a bare `docker build .` produces the wrong image.

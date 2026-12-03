@@ -111,7 +111,8 @@ $EDITOR .env     # every value is explained in the file
 containers report that commit: over the app's socket; with `--internal`, from a
 throwaway container on `homelab`, which also checks that no OAuth endpoint
 answers there; and with `--mcp`, through the real Funnel. To update:
-`git pull && ./deploy.sh --internal` (with the same flags as before).
+`git pull && ./deploy.sh --internal` (with the same flags as before), or
+`ssh yearly-deploy deploy` from your own machine (below).
 
 Without `--mcp` the connector runs with no public side at all, even if `.env`
 still names `MCP_PUBLIC_ORIGIN`: no OAuth, no consent page, no Google settings
@@ -119,6 +120,48 @@ needed.
 
 The first time, confirm each sidecar authenticated:
 `docker compose logs tailscale tailscale-mcp`.
+
+### Deploying from another machine
+
+`scripts/deploy-gate.sh` lets a dev machine deploy over SSH with a key that can
+do nothing else. sshd runs the script as a forced command, and it accepts only
+`deploy [branch|vX.Y.Z]`, `status`, `logs [service] [lines]` and `health`: no
+shell, no pty, no forwarding (`restrict`). `deploy` fetches, fast-forwards the
+checkout (it refuses if the server's checkout has local changes or has
+diverged), then runs `./deploy.sh` with the flags in `DEPLOY_FLAGS` in `.env`.
+
+On the dev machine, make a key just for this:
+
+```bash
+ssh-keygen -t ed25519 -N '' -C yearly-deploy -f ~/.ssh/yearly_deploy
+```
+
+and add to `~/.ssh/config`:
+
+```
+Host yearly-deploy
+  HostName <server address>
+  User <server user>
+  IdentityFile ~/.ssh/yearly_deploy
+  IdentitiesOnly yes
+  BatchMode yes
+```
+
+Once, on the server, from the checkout (the script must already be in it):
+
+```bash
+echo "command=\"$PWD/scripts/deploy-gate.sh\",restrict $(cat yearly_deploy.pub)" >> ~/.ssh/authorized_keys
+```
+
+Then:
+
+```bash
+ssh yearly-deploy deploy          # update the checked-out branch and deploy it
+ssh yearly-deploy deploy main     # switch to main first
+ssh yearly-deploy status
+ssh yearly-deploy logs app 200
+ssh yearly-deploy health
+```
 
 ## 3. Move your data off Railway
 
